@@ -10,6 +10,24 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 import pyautogui
 
+# Standard 21-landmark MediaPipe Hands bone topology:
+# 0: wrist
+# 1-4: thumb (CMC, MCP, IP, TIP)
+# 5-8: index (MCP, PIP, DIP, TIP)
+# 9-12: middle (MCP, PIP, DIP, TIP)
+# 13-16: ring (MCP, PIP, DIP, TIP)
+# 17-20: pinky (MCP, PIP, DIP, TIP)
+HAND_BONE_CONNECTIONS: tuple[tuple[int, int], ...] = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+)
+
+FINGER_TIP_INDICES = {4, 8, 12, 16, 20}
+
 
 class OneEuroFilter:
     """Adaptive low-pass: heavy smoothing when the hand is still, lighter when it moves.
@@ -144,11 +162,12 @@ class HandTrackerApp:
     PINCH_OFF = 0.48
     # How far a pinch may travel before it becomes a stroke instead of a click.
     DRAG_SLOP_PX = 8.0
+    VISUAL_WINDOW_NAME = "Hand Bone Visualizer"
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("Finger Tracker - Status")
-        self.root.geometry("200x100")
+        self.root.geometry("240x105")
         self.root.resizable(True, True)
 
         pyautogui.FAILSAFE = True
@@ -180,6 +199,9 @@ class HandTrackerApp:
         self.current_theme = "dark"
 
         self.running = True
+        self.visual_enabled = False
+        self.edge_band_enabled = False
+        self._visual_window_open = False
         self.hand_detected = False
         self.paused = False
         self.action_text = "Action: Idle"
@@ -200,6 +222,8 @@ class HandTrackerApp:
         self._open_since = 0.0
         self._frame_lock = threading.Lock()
         self._latest_frame = None
+        self._visual_lock = threading.Lock()
+        self._latest_visual_frame = None
         self.cap = None
 
         self.pinch_active = False
@@ -277,6 +301,18 @@ class HandTrackerApp:
         )
         self.theme_btn.pack(side=tk.RIGHT)
 
+        self.visual_btn = tk.Button(
+            self.top_bar,
+            text="Visual",
+            font=("Segoe UI", 7, "bold"),
+            relief=tk.FLAT,
+            padx=4,
+            pady=1,
+            cursor="hand2",
+            command=self._toggle_visual,
+        )
+        self.visual_btn.pack(side=tk.RIGHT, padx=(0, 4))
+
         self.card_frame = tk.Frame(
             self.main_frame, padx=6, pady=3, highlightthickness=1
         )
@@ -325,17 +361,35 @@ class HandTrackerApp:
             fg=t["fg"],
             activebackground=t["accent_hover"],
             activeforeground=t["fg"],
+            text="White" if self.current_theme == "dark" else "Dark",
+        )
+
+        visual_bg = t["accent_hover"] if self.visual_enabled else t["panel"]
+        self.visual_btn.configure(
+            bg=visual_bg,
+            fg=t["fg"],
+            activebackground=t["accent_hover"],
+            activeforeground=t["fg"],
+            highlightbackground=t["border"],
+            highlightthickness=1,
+            text="Visual: ON" if self.visual_enabled else "Visual",
         )
 
         if hasattr(self, "overlay"):
             self.overlay.set_color(t["accent"])
 
-        self.theme_btn.configure(
-            text="White" if self.current_theme == "dark" else "Dark"
-        )
-
     def _toggle_theme(self) -> None:
         self.current_theme = "white" if self.current_theme == "dark" else "dark"
+        self._apply_theme()
+
+    def _toggle_visual(self) -> None:
+        self.visual_enabled = not self.visual_enabled
+        if not self.visual_enabled:
+            with self._visual_lock:
+                self._latest_visual_frame = None
+            if self._visual_window_open:
+                cv2.destroyWindow(self.VISUAL_WINDOW_NAME)
+                self._visual_window_open = False
         self._apply_theme()
 
     @staticmethod
@@ -346,6 +400,92 @@ class HandTrackerApp:
         # Distance from the wrist, so a tilted hand still counts as pointing.
         # Image-Y alone fails as soon as the finger isn't straight up.
         return self._dist(lm[0], lm[tip_idx]) > self._dist(lm[0], lm[pip_idx]) + margin
+
+    def _draw_hand_skeleton(self, canvas_bgr, lm) -> None:
+        """Draw the 21-point MediaPipe hand bone structure onto a BGR frame."""
+        h, w = canvas_bgr.shape[:2]
+        pts: list[tuple[int, int]] = []
+        for p in lm:
+            px = min(max(int(round(p.x * w)), 0), w - 1)
+            py = min(max(int(round(p.y * h)), 0), h - 1)
+            pts.append((px, py))
+
+        # Bone segments (dark outline + crisp light core for readability)
+        for start_idx, end_idx in HAND_BONE_CONNECTIONS:
+            p1 = pts[start_idx]
+            p2 = pts[end_idx]
+            cv2.line(canvas_bgr, p1, p2, (20, 10, 35), 4, cv2.LINE_AA)
+            cv2.line(canvas_bgr, p1, p2, (245, 230, 255), 2, cv2.LINE_AA)
+
+        # Thumb-to-index pinch link indicator
+        cv2.line(canvas_bgr, pts[4], pts[8], (120, 255, 220), 1, cv2.LINE_AA)
+
+        # Joint nodes
+        for idx, (px, py) in enumerate(pts):
+            if idx == 0:
+                cv2.circle(canvas_bgr, (px, py), 6, (255, 180, 90), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgr, (px, py), 6, (255, 255, 255), 1, cv2.LINE_AA)
+            elif idx in FINGER_TIP_INDICES:
+                cv2.circle(canvas_bgr, (px, py), 5, (124, 58, 237), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgr, (px, py), 5, (255, 255, 255), 1, cv2.LINE_AA)
+            else:
+                cv2.circle(canvas_bgr, (px, py), 3, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(canvas_bgr, (px, py), 3, (76, 29, 149), 1, cv2.LINE_AA)
+
+    def _render_visual_frame(self, mirrored_bgr, lm) -> None:
+        vis = mirrored_bgr.copy()
+        h, w = vis.shape[:2]
+
+        if self.edge_band_enabled:
+            band_top = int(h * 0.34)
+            band_bot = int(h * 0.56)
+            band_left = int(w * 0.16)
+            band_right = int(w * 0.84)
+            roi = vis[band_top:band_bot, band_left:band_right]
+            if roi.size > 0:
+                gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+                edges = cv2.Canny(gray, 70, 160)
+                edge_bgr = cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+                vis[band_top:band_bot, band_left:band_right] = edge_bgr
+                cv2.rectangle(
+                    vis,
+                    (band_left, band_top),
+                    (band_right, band_bot),
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+        if lm is not None:
+            self._draw_hand_skeleton(vis, lm)
+
+        # HUD strip at top-left
+        cv2.rectangle(vis, (8, 8), (w - 8, 56), (15, 10, 26), -1)
+        status_line = f"{self.action_text} | {self.finger_coords}"
+        cv2.putText(
+            vis,
+            status_line,
+            (16, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        edge_state = "ON" if self.edge_band_enabled else "OFF"
+        cv2.putText(
+            vis,
+            f"[E] Edge Band: {edge_state}   [Q] Close Visual",
+            (16, 48),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (216, 180, 254),
+            1,
+            cv2.LINE_AA,
+        )
+
+        with self._visual_lock:
+            self._latest_visual_frame = vis
 
     def _map_to_screen(self, norm_x: float, norm_y: float) -> tuple[float, float]:
         min_x, max_x = 0.10, 0.90
@@ -682,8 +822,9 @@ class HandTrackerApp:
                 continue
 
             now = time.monotonic()
-            if result.hand_landmarks:
-                lm = result.hand_landmarks[0]
+            lm = result.hand_landmarks[0] if result.hand_landmarks else None
+
+            if lm is not None:
                 self.hand_detected = True
                 self._last_hand_time = now
                 self.finger_coords = f"X:{lm[8].x:.2f} Y:{lm[8].y:.2f}"
@@ -691,9 +832,56 @@ class HandTrackerApp:
             elif now - self._last_hand_time < 0.14 and self._last_hand_time > 0.0:
                 # A one- or two-frame dropout used to reset the filter and
                 # fling the cursor on the next detection.
-                continue
+                pass
             else:
                 self._lost_hand()
+
+            if self.visual_enabled:
+                self._render_visual_frame(mirrored, lm)
+
+    def _pump_visual_window(self) -> None:
+        if not self.visual_enabled:
+            if self._visual_window_open:
+                cv2.destroyWindow(self.VISUAL_WINDOW_NAME)
+                self._visual_window_open = False
+            return
+
+        frame_to_show = None
+        with self._visual_lock:
+            if self._latest_visual_frame is not None:
+                frame_to_show = self._latest_visual_frame
+                self._latest_visual_frame = None
+
+        if frame_to_show is not None:
+            cv2.imshow(self.VISUAL_WINDOW_NAME, frame_to_show)
+            self._visual_window_open = True
+
+        if not self._visual_window_open:
+            return
+
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), ord("Q")):
+            self.visual_enabled = False
+            cv2.destroyWindow(self.VISUAL_WINDOW_NAME)
+            self._visual_window_open = False
+            self._apply_theme()
+            return
+        if key in (ord("e"), ord("E")):
+            self.edge_band_enabled = not self.edge_band_enabled
+
+        # Detect if the user clicked the window's close [X] button
+        try:
+            visible = cv2.getWindowProperty(
+                self.VISUAL_WINDOW_NAME, cv2.WND_PROP_VISIBLE
+            )
+            if visible < 1:
+                self.visual_enabled = False
+                self._visual_window_open = False
+                self._apply_theme()
+        except cv2.error:
+            self.visual_enabled = False
+            self._visual_window_open = False
+            self._apply_theme()
 
     def _refresh_ui_state(self) -> None:
         if not self.running:
@@ -702,6 +890,7 @@ class HandTrackerApp:
         self.camera_label.configure(text=self.camera_status)
         self.hand_label.configure(text=self.action_text)
         self.coord_label.configure(text=self.finger_coords)
+        self._pump_visual_window()
 
         if self.hand_detected and not self.paused:
             try:
@@ -725,6 +914,7 @@ class HandTrackerApp:
             self.cap.release()
         self.landmarker.close()
         self.overlay.destroy()
+        cv2.destroyAllWindows()
         self.root.destroy()
 
 
