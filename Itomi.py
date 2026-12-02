@@ -508,13 +508,13 @@ class HandTrackerApp:
                 pass
 
     def _filtered_points(self, lm, now: float) -> tuple[float, float, float, float]:
-        # Mostly the index knuckle. The fingertip is the noisiest landmark,
-        # and mapping it across the whole monitor turns a few millimeters
-        # of shake into a cursor that won't sit still.
+        # Keep a steady palm/index-knuckle anchor for drag offset, but bias
+        # the cursor point toward the actual fingertip for more precise aiming.
+        # The filtered fingertip still suppresses the small landmark jitter.
         anchor_x = lm[5].x * 0.82 + lm[0].x * 0.18
         anchor_y = lm[5].y * 0.82 + lm[0].y * 0.18
-        tip_x = lm[5].x * 0.62 + lm[8].x * 0.38
-        tip_y = lm[5].y * 0.62 + lm[8].y * 0.38
+        tip_x = lm[5].x * 0.28 + lm[8].x * 0.72
+        tip_y = lm[5].y * 0.28 + lm[8].y * 0.72
 
         if self._snap_pointer:
             self.fx_anchor.snap(anchor_x, now)
@@ -538,14 +538,16 @@ class HandTrackerApp:
             dx = target_x - self.smooth_x
             dy = target_y - self.smooth_y
             dist = math.hypot(dx, dy)
-            # Slack band: ignore wobble inside it, and when the hand does
-            # move, follow without jumping by the size of the band.
-            slack = max(12.0, self.screen_w * 0.006)
-            if dist <= slack:
+
+            # A small deadband removes sensor shimmer without making the
+            # pointer feel stuck. Blend more aggressively for large movements
+            # so precision and responsiveness are both preserved.
+            deadband = 2.5
+            if dist <= deadband:
                 return
-            keep = slack / dist
-            self.smooth_x = target_x - dx * keep
-            self.smooth_y = target_y - dy * keep
+            alpha = 0.58 + min(dist / 900.0, 0.30)
+            self.smooth_x += dx * alpha
+            self.smooth_y += dy * alpha
 
         ix = int(round(self.smooth_x))
         iy = int(round(self.smooth_y))
